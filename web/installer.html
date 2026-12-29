@@ -2,6 +2,8 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src 'self' data: blob: https://www.google.com/images/cleardot.gif; connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Installer NOBTK</title>
 <meta name="description" content="Installe NOBTK sur Android ou iPhone pour tester la file d'attente de ton salon.">
@@ -101,19 +103,6 @@ ol.steps b{font-weight:700}
 
   <p class="foot">Une question ? <a href="https://wa.me/212634364422">WhatsApp 06 34 36 44 22</a></p>
 </div>
-<script>
-(function(){
-  var ua=navigator.userAgent;
-  var ios=/iP(hone|ad|od)/.test(ua)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
-  var inApp=/FBAN|FBAV|Instagram|Line\//.test(ua);
-  var q=new URLSearchParams(location.search).get("os");
-  var os=q==="ios"||q==="android"?q:(ios?"ios":"android");
-  function show(o){document.querySelectorAll("[data-os]").forEach(function(b){b.setAttribute("aria-pressed",String(b.dataset.os===o))});
-    document.querySelectorAll("[data-sec]").forEach(function(s){s.hidden=s.dataset.sec!==o})}
-  document.querySelectorAll("[data-os]").forEach(function(b){b.onclick=function(){show(b.dataset.os)}});
-  if(ios&&inApp)document.querySelector('[data-k="notsafari"]').hidden=false;
-  show(os);
-})();
-</script>
+<script src="installer.js"></script>
 </body>
 </html>

@@ -2,66 +2,207 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // A barbershop. Clients read it; the barber dashboard can only change its own day-to-day settings.
-    // Everything else (activation, services, prices, barber code) is changed by the owner, signed in.
+    // ---------- who is who ----------
+    // The owner: a document owners/{uid}, created by hand in the Firebase console. No app can write it.
+    function isOwner() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/owners/$(request.auth.uid));
+    }
+    // A barber: a document members/{uid} with his salon, written by the owner's dashboard.
+    function isBarber(shopId) {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.shopId == shopId;
+    }
+    function isStaff(shopId) { return isOwner() || isBarber(shopId); }
+
+    match /owners/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+    match /members/{uid} {
+      allow get: if (request.auth != null && request.auth.uid == uid) || isOwner();
+      allow list, write: if isOwner();
+    }
+
+    // ---------- salons ----------
+    // Public card of the salon. The barber changes only his day-to-day settings; the plan belongs to the owner.
     match /shops/{shopId} {
       allow read: if true;
-      allow create, delete: if request.auth != null;
-      // The barber also sets the salon photo (a small image, under ~300 KB), his services and prices, hours,
-      // barbers' names, the learned pace of cuts and whether daily revenue is kept.
-      allow update: if request.auth != null
-        || (request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['name', 'paused', 'chairs', 'grace', 'blockDays', 'lastSeen', 'photo',
-                      'services', 'hours', 'barbers', 'pace', 'noRevenue',
-                      'setupDone', 'working', 'bpause'])
-            && (!('photo' in request.resource.data)
-                || (request.resource.data.photo is string && request.resource.data.photo.size() < 300000))
-            // the team can't be bigger than the plan the owner set (maxBarbers, changed only by the owner)
-            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['chairs', 'barbers'])
-                || (request.resource.data.get('chairs', 1) <= resource.data.get('maxBarbers', 4)
-                    && request.resource.data.get('barbers', []).size() <= resource.data.get('maxBarbers', 4))));
+      allow create, delete: if isOwner();
+      allow update: if isOwner() || (isBarber(shopId) && barberShopEdit());
 
-      // Tickets may carry the client's optional photo (small, under ~60 KB).
-      // A new ticket only if the salon is active and its subscription is paid
-      // (paidUntilMs, set only by the owner, plus 3 days of grace). Salons without a date are not limited.
-      function shopOpen(shopId) {
+      function barberShopEdit() {
+        let d = request.resource.data;
+        let ch = d.diff(resource.data).affectedKeys();
+        return ch.hasOnly(['name', 'paused', 'chairs', 'grace', 'blockDays', 'lastSeen', 'photo',
+                           'services', 'hours', 'barbers', 'pace', 'noRevenue', 'setupDone', 'working', 'bpause'])
+          && (!('photo' in d) || (d.photo is string && d.photo.size() < 300000))
+          && (!ch.hasAny(['chairs', 'barbers'])
+              || (d.get('chairs', 1) <= resource.data.get('maxBarbers', 4)
+                  && d.get('barbers', []).size() <= resource.data.get('maxBarbers', 4)));
+      }
+
+      // Open for new tickets: active, not paused, subscription paid (plus 3 days of grace).
+      function shopOpen() {
         let s = get(/databases/$(database)/documents/shops/$(shopId)).data;
         return s.get('active', true) != false
+          && s.get('paused', false) != true
           && request.time.toMillis() < s.get('paidUntilMs', 99999999999999) + 259200000;
       }
-      function photoOk() {
-        return !('photo' in request.resource.data)
-          || (request.resource.data.photo is string && request.resource.data.photo.size() < 60000);
+      // A client blocked after repeated absences can't take a ticket. The list itself stays private.
+      function notBlocked(phone) {
+        return !exists(/databases/$(database)/documents/shops/$(shopId)/clients/$(phone))
+          || get(/databases/$(database)/documents/shops/$(shopId)/clients/$(phone)).data.get('blockedUntil', null) == null
+          || get(/databases/$(database)/documents/shops/$(shopId)/clients/$(phone)).data.blockedUntil < request.time.toMillis();
       }
+      // One active ticket per phone or browser (a ticket forgotten since yesterday doesn't count).
+      function noActiveTicket() {
+        return !exists(/databases/$(database)/documents/shops/$(shopId)/turns/$(request.auth.uid))
+          || get(/databases/$(database)/documents/shops/$(shopId)/turns/$(request.auth.uid)).data.at < request.time - duration.value(12, 'h')
+          || ticketOver(get(/databases/$(database)/documents/shops/$(shopId)/turns/$(request.auth.uid)).data.tid);
+      }
+      function ticketOver(tid) {
+        return !exists(/databases/$(database)/documents/shops/$(shopId)/tickets/$(tid))
+          || !(get(/databases/$(database)/documents/shops/$(shopId)/tickets/$(tid)).data.status in ['waiting', 'chair', 'called']);
+      }
+
+      // The line everybody sees: numbers and times only. Names, phones and photos are in /private.
       match /tickets/{ticketId} {
-        allow read, delete: if true;
-        allow create: if photoOk() && shopOpen(shopId);
-        allow update: if photoOk();
+        allow read: if true;
+        allow delete: if isStaff(shopId);
+        allow create: if (isStaff(shopId) && !request.resource.data.keys().hasAny(['name', 'phone', 'photo']))
+          || (request.auth != null && ticketOk() && shopOpen() && noActiveTicket() && backed());
+        allow update: if (isStaff(shopId)
+              && !request.resource.data.diff(resource.data).addedKeys().hasAny(['name', 'phone', 'photo'])
+              && !request.resource.data.diff(resource.data).changedKeys().hasAny(['name', 'phone', 'photo']))
+          || (request.auth != null && mine() && myEdit());
+
+        function ticketOk() {
+          let d = request.resource.data;
+          return d.keys().hasOnly(['num', 'ts', 'pref', 'alertOk', 'svc', 'src', 'status', 'onWay', 'chair', 'etaAtJoin', 'travel', 'uid'])
+            && d.uid == request.auth.uid
+            && d.ts == request.time
+            && d.src == 'app' && d.status == 'waiting' && d.chair == null && d.onWay == false
+            && d.num is int && d.num > 0 && d.num < 10000
+            && d.svc is string && d.svc.size() < 60
+            && d.alertOk is bool
+            && d.etaAtJoin is number
+            && (d.pref == null || (d.pref is int && d.pref >= 0 && d.pref < 10))
+            && (d.travel == null || (d.travel is int && d.travel >= 0 && d.travel <= 240));
+        }
+        // Sent together with the private card (name, valid phone) and the "last ticket" marker.
+        function backed() {
+          let p = getAfter(/databases/$(database)/documents/shops/$(shopId)/private/$(ticketId)).data;
+          let t = getAfter(/databases/$(database)/documents/shops/$(shopId)/turns/$(request.auth.uid)).data;
+          return p.uid == request.auth.uid
+            && p.phone.matches('^0[5-7][0-9]{8}$')
+            && notBlocked(p.phone)
+            && t.at == request.time && t.tid == ticketId;
+        }
+        function mine() {
+          return resource.data.get('uid', '') == request.auth.uid
+            || (exists(/databases/$(database)/documents/shops/$(shopId)/links/$(request.auth.uid))
+                && get(/databases/$(database)/documents/shops/$(shopId)/links/$(request.auth.uid)).data.tid == ticketId);
+        }
+        // What a client may change on his own ticket: "I'm coming", "I'm here", travel time, cancel.
+        function myEdit() {
+          let d = request.resource.data;
+          let ch = d.diff(resource.data).affectedKeys();
+          return ch.hasOnly(['onWay', 'onWayAt', 'arrived', 'arrivedAt', 'travel', 'seen', 'alertOk', 'status', 'chair', 'byShop'])
+            && resource.data.status in ['waiting', 'chair', 'called']
+            && (!ch.hasAny(['status', 'chair', 'byShop']) || (d.status == 'cancelled' && d.chair == null && d.byShop == false))
+            && d.get('onWay', false) is bool
+            && d.get('arrived', false) is bool
+            && d.get('alertOk', false) is bool
+            && d.get('onWayAt', 0) is number
+            && d.get('arrivedAt', 0) is number
+            && d.get('seen', 0) is number
+            && (d.get('travel', null) == null || (d.travel is int && d.travel >= 0 && d.travel <= 240));
+        }
       }
-      match /clients/{phone} {
-        allow read, create, update: if true;
-        allow delete: if request.auth != null;
+
+      // Name, phone and photo of each ticket: only the salon and the owner.
+      match /private/{ticketId} {
+        allow read, update, delete: if isStaff(shopId);
+        allow create: if isStaff(shopId) || (request.auth != null && cardOk());
+
+        function cardOk() {
+          let d = request.resource.data;
+          return d.keys().hasOnly(['name', 'phone', 'photo', 'consentAt', 'uid', 'key'])
+            && d.uid == request.auth.uid
+            && d.name is string && d.name.size() > 0 && d.name.size() <= 40
+            && d.phone is string && d.phone.size() == 10
+            && d.key is string && d.key.size() == 32
+            && d.consentAt is number
+            && (!('photo' in d) || (d.photo is string && d.photo.size() < 60000))
+            && !exists(/databases/$(database)/documents/shops/$(shopId)/tickets/$(ticketId))
+            && getAfter(/databases/$(database)/documents/shops/$(shopId)/tickets/$(ticketId)).data.uid == request.auth.uid;
+        }
       }
-      // Daily summaries written when the barber starts a new day.
+
+      // Each device's last ticket: at most one new ticket every 20 seconds.
+      match /turns/{uid} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        allow create: if turnOk();
+        allow update: if turnOk() && request.time > resource.data.at + duration.value(20, 's');
+        allow delete: if isOwner();
+
+        function turnOk() {
+          let d = request.resource.data;
+          return request.auth != null && request.auth.uid == uid
+            && d.keys().hasOnly(['at', 'tid'])
+            && d.at == request.time
+            && d.tid is string && d.tid.size() < 40;
+        }
+      }
+
+      // The same client on another browser (iPhone Home Screen): proves it with the secret key kept in his link.
+      match /links/{uid} {
+        allow read: if false;
+        allow delete: if isOwner();
+        allow create, update: if request.auth != null && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['tid', 'key'])
+          && request.resource.data.tid is string
+          && request.resource.data.key is string && request.resource.data.key.size() == 32
+          && get(/databases/$(database)/documents/shops/$(shopId)/private/$(request.resource.data.tid)).data.key == request.resource.data.key;
+      }
+
+      // Absences by phone number, and daily totals: only the salon and the owner.
+      match /clients/{phone} { allow read, write: if isStaff(shopId); }
       match /days/{day} {
-        allow read, create, update: if true;
-        allow delete: if request.auth != null;
+        allow read, create, update: if isStaff(shopId);
+        allow delete: if isOwner();
       }
     }
 
-    // Private shop profiles (contact, subscription, payments, notes): only the owner, signed in.
-    match /shopProfiles/{shopId} {
-      allow read, write: if request.auth != null;
-    }
+    // Private shop profiles (contact, subscription, payments, notes): only the owner.
+    match /shopProfiles/{shopId} { allow read, write: if isOwner(); }
 
-    // Barber sign-up form: anyone can send one, only the owner (signed in) can read and manage them.
+    // Barber sign-up form: at most 5 per device, checked and size-limited. Only the owner reads them.
     match /signups/{id} {
-      allow create: if request.resource.data.shop is string
-                    && request.resource.data.shop.size() > 0
-                    && request.resource.data.shop.size() < 80
-                    && request.resource.data.owner is string
-                    && request.resource.data.phone is string;
-      allow read, update, delete: if request.auth != null;
+      allow read, update, delete: if isOwner();
+      allow create: if request.auth != null && id.matches('^' + request.auth.uid + '_[0-4]$') && signupOk();
+
+      function signupOk() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['shop', 'city', 'address', 'chairs', 'barbers', 'owner', 'phone', 'email', 'services', 'hours',
+                                 'billing', 'plan', 'price', 'trialEnds', 'source', 'status', 'createdAt'])
+          && d.shop is string && d.shop.size() > 0 && d.shop.size() < 80
+          && d.owner is string && d.owner.size() > 0 && d.owner.size() < 80
+          && d.phone is string && d.phone.size() < 25
+          && d.city is string && d.city.size() < 80
+          && d.address is string && d.address.size() < 200
+          && d.email is string && d.email.size() < 120
+          && d.source is string && d.source.size() < 60
+          && d.chairs is int && d.chairs >= 1 && d.chairs <= 10
+          && d.services is list && d.services.size() <= 40
+          && d.hours is list && d.hours.size() <= 7
+          && d.billing in ['month', 'year']
+          && d.price is number
+          && d.status == 'nouveau'
+          && d.createdAt == request.time;
+      }
     }
   }
 }

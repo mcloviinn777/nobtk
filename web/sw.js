@@ -1,6 +1,6 @@
 // NOBTK service worker: makes the app installable and shows notifications.
-const CACHE = "nobtk-v1";
-const SHELL = ["./", "./index.html", "./config.js", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
+const CACHE = "nobtk-v2";
+const SHELL = ["./", "./index.html", "./config.js", "./secure.js", "./photo.js", "./index.js", "./vendor/firebase-app-compat.js", "./vendor/firebase-auth-compat.js", "./vendor/firebase-firestore-compat.js", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

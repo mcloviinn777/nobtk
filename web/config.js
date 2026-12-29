@@ -12,9 +12,7 @@ window.NOBTK_CONFIG = {
   },
 
   // One id per barbershop. The client link and the barber dashboard use the same id.
-  shopId: "barber-mohammedia",
+  shopId: "barber-mohammedia"
 
-  // Code the barber types to open the dashboard and the TV screen.
-  // Pilot-level protection only: anyone who reads the site's code can see it.
-  barberPin: "2580"
+  // No salon code here: this file is public. Codes are created in the admin dashboard.
 };
