@@ -3,3 +3,6 @@ android/build/
 android/app/build/
 android/local.properties
 .DS_Store
+node_modules/
+firebase.json
+*.log
